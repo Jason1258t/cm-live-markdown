@@ -10,7 +10,7 @@
 - Сочетания: Tab / Shift+Tab (вложенность пунктов, ячейки таблиц), Backspace за маркером снимает его целиком, Enter продолжает список, Ctrl/Cmd+B / I / E / K, Ctrl/Cmd+Shift+X, Ctrl/Cmd+Enter — чекбокс.
 - Оформление — CSS-переменные, без привязки к дизайну сайта.
 
-Ядро — набор расширений CodeMirror без React; к нему тонкая обёртка для React (`cm-live-markdown/react`).
+Для ввода есть расширения CodeMirror без React и обёртка `cm-live-markdown/react`. Для чтения документа в React используйте `cm-live-markdown/static`. Этот модуль работает без CodeMirror и DOM.
 
 ## Установка
 
@@ -18,7 +18,29 @@
 npm i cm-live-markdown @codemirror/state @codemirror/view @codemirror/language @codemirror/lang-markdown @codemirror/commands @lezer/common @lezer/markdown
 ```
 
-Пакеты `@codemirror/*` — peer-зависимости: используется та же копия, что у вас в проекте. React (≥ 18) нужен только для `cm-live-markdown/react`. Пакет только ESM.
+Пакет только ESM. С версии 0.2 зависимости разных точек входа помечены как необязательные peer-зависимости. При обновлении редактора установите пакеты CodeMirror и Lezer из команды выше явно. Для `cm-live-markdown/react` добавьте React ≥ 18.
+
+## Статический просмотр
+
+Для приложения, которое только показывает Markdown, достаточно следующего набора.
+
+```bash
+npm i cm-live-markdown react@">=18" react-markdown@10 remark-gfm@4
+```
+
+```tsx
+import { StaticMarkdown } from 'cm-live-markdown/static';
+
+function Preview({ text }: { text: string }) {
+  return <StaticMarkdown value={text} />;
+}
+```
+
+Передавайте исходный текст из `LiveMarkdown` в `value`. Просмотр использует `react-markdown` и `remark-gfm` для таблиц, зачёркивания, списков задач и автоматических ссылок. В таблицах работают ссылки и код. Для оформления служит класс `lmd-table-view`. Стили задаёт приложение.
+
+HTML в исходнике пропускается. Изображения выключены по умолчанию, для доверенных источников есть свойство `images`. Свойство `components` позволяет заменить элементы, например `a` или `table`. При передаче `urlTransform` приложение берёт на себя проверку адресов вместо стандартной проверки `react-markdown`.
+
+Просмотр следует GFM. Расширения редактора для буквенных списков, подписанных линий, тире и пользовательских токенов автоматически не переносятся. Для одинакового вида таблиц при вводе и чтении подключите [этот же компонент к виджету редактора](#таблицы).
 
 ## Без React
 
@@ -138,12 +160,13 @@ liveMarkdown({
 
 ```tsx
 import { createRoot } from 'react-dom/client';
+import { StaticMarkdown } from 'cm-live-markdown/static';
 
 liveMarkdown({
   tables: {
     render(source, dom) {
       const root = createRoot(dom);
-      root.render(<Markdown source={source} />);
+      root.render(<StaticMarkdown value={source} />);
       return () => queueMicrotask(() => root.unmount()); // не посреди отрисовки React
     },
   },

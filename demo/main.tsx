@@ -2,8 +2,9 @@ import { StrictMode, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { InlineToken } from '../src/index.ts';
 import { LiveMarkdown } from '../src/react.tsx';
+import { StaticMarkdown } from '../src/static.ts';
 
-/** Демо: свой токен #тег, картинки из буфера (как blob-адреса), встроенные таблицы, русские подписи */
+/** Демо: свой токен #тег, картинки из буфера (как blob-адреса), общий просмотр таблиц, русские подписи */
 
 const tag: InlineToken = {
   pattern: /#[\p{L}\d_-]+/gu,
@@ -37,7 +38,7 @@ const START = `# Живой Markdown
 | Что | Сколько |
 | --- | --- |
 | Свои токены | #тег |
-| Таблица | раскрывается по клику |
+| **Таблица** | код \`wait\` и [ссылка](https://codemirror.net) |
 
 ---
 
@@ -57,6 +58,13 @@ function App() {
           placeholder="Пишите…"
           options={{
             tokens: [tag],
+            tables: {
+              render(value, dom) {
+                const root = createRoot(dom);
+                root.render(<StaticMarkdown value={value} />);
+                return () => queueMicrotask(() => root.unmount());
+              },
+            },
             phrases: {
               imageLoading: 'Загрузка картинки…',
               imageNotFound: 'Картинка не найдена',
@@ -71,6 +79,10 @@ function App() {
         />
       </div>
       <div className="row">Картинок в тексте: {media.length}</div>
+      <details>
+        <summary>Статический просмотр</summary>
+        <StaticMarkdown value={text} />
+      </details>
       <pre>{text}</pre>
     </>
   );
