@@ -126,8 +126,8 @@ export const liveMarkdownTheme = EditorView.baseTheme({
 
   // таблица, отрисованная вне курсора
   '.lmd-table-widget': { cursor: 'text', padding: '2px 0' },
-  '.lmd-table-view': { borderCollapse: 'collapse' },
-  '.lmd-table-view th, .lmd-table-view td': {
+  '.lmd-table-widget > .lmd-table-view': { borderCollapse: 'collapse' },
+  '.lmd-table-widget > .lmd-table-view th, .lmd-table-widget > .lmd-table-view td': {
     border: '1px solid var(--lmd-rule, rgba(127, 127, 127, 0.35))',
     padding: '3px 8px',
     textAlign: 'left',

@@ -21,4 +21,8 @@ jobs:
       - run: npx tsc --noEmit
       - run: npm run format:check
       - run: npm test
+      - if: matrix.node == 24
+        run: npx playwright install --with-deps chromium --only-shell
+      - if: matrix.node == 24
+        run: npm run test:browser
       - run: npm pack --dry-run

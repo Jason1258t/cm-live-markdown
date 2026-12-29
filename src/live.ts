@@ -1,5 +1,8 @@
+import { matchTokens, cellSeparators, type TokenPattern } from './inline.ts';
+import { defaultPhrases, imageUrl, missingImage, type ImageSettings, type Phrases } from './shared.ts';
+export { defaultPhrases, type Phrases } from './shared.ts';
 import { markdownKeymap, markdownLanguage } from '@codemirror/lang-markdown';
-import { Language, syntaxTree } from '@codemirror/language';
+import { Language, syntaxTree, syntaxTreeAvailable } from '@codemirror/language';
 import { Prec, RangeSetBuilder, StateEffect, StateField, type EditorState, type Extension } from '@codemirror/state';
 import {
   Decoration,
@@ -10,8 +13,8 @@ import {
   type DecorationSet,
   type ViewUpdate,
 } from '@codemirror/view';
-import type { SyntaxNode } from '@lezer/common';
-import { liveMarkdownKeymap } from './commands.ts';
+import { Parser, type Input, type Tree, type TreeFragment, type SyntaxNode } from '@lezer/common';
+import { markdownKeys } from './commands.ts';
 import type { MarkdownParser } from '@lezer/markdown';
 import { letterLists } from './letters.ts';
 import { liveMarkdownTheme } from './theme.ts';
@@ -24,20 +27,14 @@ import { liveMarkdownTheme } from './theme.ts';
 // ------------------------------------------------------------------ настройки
 
 /** Свой строчный токен: всё, что совпало с регуляркой, вне курсора заменяется значком */
-export interface InlineToken {
-  /** Регулярка с флагом `g`; совпадения внутри кода не трогаются */
-  pattern: RegExp;
+export interface InlineToken extends TokenPattern {
   /** Значок вместо текста. Вызывается заново после `refreshLivePreview` */
   render: (match: RegExpExecArray, view: EditorView) => HTMLElement;
-  /** Класс исходника токена под курсором (по умолчанию `lmd-token-src`) */
-  sourceClass?: string;
+  /** Уборка виджета при смене текста, фокуса или закрытии редактора. */
+  destroy?: (dom: HTMLElement) => void;
 }
 
-export interface ImageOptions {
-  /** Адрес для `<img>` по адресу из `![…](адрес)` — например, `file:<id>` → blob/https. По умолчанию как есть */
-  resolve?: (src: string) => string | Promise<string>;
-  /** Картинка ещё загружается — показать подпись `imageLoading` вместо `<img>` */
-  pending?: (src: string) => boolean;
+export interface ImageOptions extends ImageSettings {
   /**
    * Вставили или бросили файлы-картинки: загрузить и вставить текст в позицию `pos`.
    * Вернуть `false` — не перехватывать (сработает обычная вставка).
@@ -56,21 +53,6 @@ export interface TableOptions {
    */
   render?: (source: string, dom: HTMLElement) => void | (() => void);
 }
-
-/** Подписи. По умолчанию английские */
-export interface Phrases {
-  imageLoading: string;
-  /** К подписи добавляется `: <alt>`, если он есть */
-  imageNotFound: string;
-  /** Подсказка над отрисованной таблицей */
-  tableHint: string;
-}
-
-export const defaultPhrases: Phrases = {
-  imageLoading: 'Loading image…',
-  imageNotFound: 'Image not found',
-  tableHint: 'Click to edit the table',
-};
 
 export interface LiveMarkdownOptions {
   /** Свои строчные токены: упоминания, предметы, теги */
@@ -135,6 +117,9 @@ class TokenWidget extends WidgetType {
   }
   toDOM(view: EditorView) {
     return this.token.render(this.match, view);
+  }
+  destroy(dom: HTMLElement) {
+    this.token.destroy?.(dom);
   }
   ignoreEvent() {
     return false;
@@ -214,14 +199,30 @@ class ImageWidget extends WidgetType {
     const img = document.createElement('img');
     img.className = 'lmd-img';
     img.alt = this.alt;
-    const missing = () =>
-      img.replaceWith(note(this.alt ? `${this.phrases.imageNotFound}: ${this.alt}` : this.phrases.imageNotFound));
+    let active = true;
+    const missing = () => {
+      if (active) box.replaceChildren(note(missingImage(this.phrases.imageNotFound, this.alt)));
+    };
     img.addEventListener('error', missing, { once: true });
+    cleanups.set(box, () => {
+      active = false;
+      img.removeEventListener('error', missing);
+    });
+    box.append(note(this.phrases.imageLoading));
     Promise.resolve()
       .then(() => (this.opts.resolve ? this.opts.resolve(this.src) : this.src))
-      .then((url) => (img.src = url), missing);
-    box.append(img);
+      .then(imageUrl)
+      .then((url) => {
+        if (!active) return;
+        if (!url) return missing();
+        box.replaceChildren(img);
+        img.src = url;
+      }, missing);
     return box;
+  }
+  destroy(dom: HTMLElement) {
+    cleanups.get(dom)?.();
+    cleanups.delete(dom);
   }
   get estimatedHeight() {
     return 240;
@@ -246,7 +247,7 @@ function listDepth(item: SyntaxNode) {
 /** Номер пункта: номер первого пункта списка + место среди соседей */
 function itemNumber(state: EditorState, item: SyntaxNode) {
   const mark = item.parent?.firstChild?.getChild('ListMark');
-  const start = mark ? parseInt(state.sliceDoc(mark.from, mark.to), 10) || 1 : 1;
+  const start = mark ? parseInt(state.sliceDoc(mark.from, mark.to), 10) : 1;
   let index = 0;
   for (let n = item.prevSibling; n; n = n.prevSibling) if (n.name === 'ListItem') index++;
   return start + index;
@@ -298,12 +299,17 @@ const isLinkLike = (node: SyntaxNode | null) => node?.name === 'Link' || node?.n
 const normLabel = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
 
 /** Подписи сносок `[подпись]: адрес` документа — они стоят только на верхнем уровне */
-function linkDefinitions(state: EditorState) {
-  const labels = new Set<string>();
-  for (let n = syntaxTree(state).topNode.firstChild; n; n = n.nextSibling) {
+type Source = Pick<EditorState, 'sliceDoc'>;
+function linkDefinitions(state: Source, root: SyntaxNode) {
+  const labels = new Map<string, string>();
+  for (let n = root.firstChild; n; n = n.nextSibling) {
     if (n.name !== 'LinkReference') continue;
     const label = n.getChild('LinkLabel');
-    if (label) labels.add(normLabel(state.sliceDoc(label.from + 1, label.to - 1)));
+    const url = n.getChild('URL');
+    if (label && url) {
+      const key = normLabel(state.sliceDoc(label.from + 1, label.to - 1));
+      if (!labels.has(key)) labels.set(key, state.sliceDoc(url.from, url.to));
+    }
   }
   return labels;
 }
@@ -312,13 +318,20 @@ function linkDefinitions(state: EditorState) {
  * Ссылка без адреса — `[текст]`, `[текст][]`, `[текст][метка]` или `![подпись]` — и без сноски с такой меткой.
  * Парсер считает её ссылкой, а при показе это обычный текст в скобках: скобки не прячем.
  */
-export function isPlainBrackets(state: EditorState, node: SyntaxNode, definitions = linkDefinitions(state)) {
+export function isPlainBrackets(
+  state: EditorState,
+  node: SyntaxNode,
+  definitions = linkDefinitions(state, syntaxTree(state).topNode),
+) {
   if (!isLinkLike(node) || node.getChild('URL')) return false;
+  return !definitions.has(referenceLabel(state, node));
+}
+function referenceLabel(state: Source, node: SyntaxNode) {
   const marks = node.getChildren('LinkMark');
   const label = node.getChild('LinkLabel');
   let text = label ? state.sliceDoc(label.from + 1, label.to - 1) : '';
   if (!normLabel(text) && marks.length >= 2) text = state.sliceDoc(marks[0].to, marks[1].from);
-  return !definitions.has(normLabel(text));
+  return normLabel(text);
 }
 
 interface BuildContext {
@@ -344,25 +357,22 @@ function build(view: EditorView, ctx: BuildContext): DecorationSet {
   const out: { from: number; to: number; deco: Decoration }[] = [];
   const add = (from: number, to: number, deco: Decoration) => out.push({ from, to, deco });
   const addLine = (pos: number, deco: Decoration) => out.push({ from: pos, to: pos, deco });
-  const codeRanges: [number, number][] = [];
+
   const labeledRanges: [number, number][] = [];
-  const definitions = linkDefinitions(state);
+  const definitions = linkDefinitions(state, syntaxTree(state).topNode);
 
   for (const { from, to } of view.visibleRanges) {
     // Токены не часть грамматики Markdown (парсер может увидеть в них ссылку) — ищем регулярками
     const text = state.sliceDoc(from, to);
-    const found: { from: number; to: number; match: RegExpExecArray; token: InlineToken }[] = [];
-    for (const token of ctx.tokens) {
-      const re = new RegExp(
-        token.pattern.source,
-        token.pattern.flags.includes('g') ? token.pattern.flags : token.pattern.flags + 'g',
-      );
-      for (const m of text.matchAll(re)) {
-        if (!m[0]) continue;
-        const start = from + m.index;
-        found.push({ from: start, to: start + m[0].length, match: m as RegExpExecArray, token });
-      }
-    }
+    const found = matchTokens(text, ctx.tokens)
+      .map((hit) => ({ ...hit, from: hit.from + from, to: hit.to + from }))
+      .filter((hit) => {
+        for (let n: SyntaxNode | null = syntaxTree(state).resolveInner(hit.from, 1); n; n = n.parent) {
+          if (/Code|HTML|URL|LinkReference/.test(n.name) || (isLinkLike(n) && !isPlainBrackets(state, n, definitions)))
+            return false;
+        }
+        return true;
+      });
 
     syntaxTree(state).iterate({
       from,
@@ -408,23 +418,16 @@ function build(view: EditorView, ctx: BuildContext): DecorationSet {
           return;
         }
         if (name === 'Image') {
-          const url = node.node.getChild('URL');
-          if (ctx.images && url && !touched(node.from, node.to)) {
-            const alt = state.sliceDoc(node.from + 2, Math.max(node.from + 2, url.from - 2));
-            const widget = new ImageWidget(
-              state.sliceDoc(url.from, url.to),
-              alt,
-              ctx.images,
-              ctx.phrases,
-              ctx.generation,
-            );
+          const address = linkAddress(state, node.node, definitions);
+          if (ctx.images && address && !touched(node.from, node.to)) {
+            const alt = state.sliceDoc(node.from + 2, node.node.getChildren('LinkMark')[1].from);
+            const widget = new ImageWidget(address, alt, ctx.images, ctx.phrases, ctx.generation);
             add(node.from, node.to, Decoration.replace({ widget }));
           }
-          return;
+          return false;
         }
         if (INLINE[name]) {
           add(node.from, node.to, mark(INLINE[name]));
-          if (name === 'InlineCode') codeRanges.push([node.from, node.to]);
           return;
         }
         // Голая ссылка (https://…, www.…) и <https://…> — сам адрес и есть текст: не прячем, оформляем ссылкой
@@ -437,7 +440,6 @@ function build(view: EditorView, ctx: BuildContext): DecorationSet {
           return;
         }
         if (name === 'FencedCode' || name === 'CodeBlock') {
-          codeRanges.push([node.from, node.to]);
           for (let pos = node.from; pos <= node.to;) {
             const l = state.doc.lineAt(pos);
             addLine(l.from, line('lmd-codeblock'));
@@ -511,7 +513,6 @@ function build(view: EditorView, ctx: BuildContext): DecorationSet {
     }
 
     for (const t of found) {
-      if (codeRanges.some(([a, b]) => t.from >= a && t.to <= b)) continue;
       if (touched(t.from, t.to)) add(t.from, t.to, mark(t.token.sourceClass ?? 'lmd-token-src'));
       else add(t.from, t.to, Decoration.replace({ widget: new TokenWidget(t.match, t.token, ctx.generation) }));
     }
@@ -533,13 +534,19 @@ function build(view: EditorView, ctx: BuildContext): DecorationSet {
 // ------------------------------------------------------------------ таблицы — отрисованная таблица вне курсора
 
 /** Встроенная таблица: текст ячеек как есть, без разметки внутри */
-function renderPlainTable(source: string, dom: HTMLElement) {
-  const cells = (row: string) =>
-    row
-      .trim()
-      .replace(/^\||\|$/g, '')
-      .split(/(?<!\\)\|/)
-      .map((c) => c.trim().replace(/\\\|/g, '|'));
+function renderPlainTable(source: string, dom: HTMLElement, tokens: readonly InlineToken[] = []) {
+  const cells = (row: string) => {
+    const text = row.trim();
+    const separators = cellSeparators(text, tokens);
+    if (separators[0] !== 0) separators.unshift(-1);
+    if (separators.at(-1) !== text.length - 1) separators.push(text.length);
+    return separators.slice(1).map((end, i) =>
+      text
+        .slice(separators[i] + 1, end)
+        .trim()
+        .replace(/\\\|/g, '|'),
+    );
+  };
   const rows = source.split('\n').filter((r) => r.trim());
   const table = document.createElement('table');
   table.className = 'lmd-table-view';
@@ -573,11 +580,11 @@ class TableWidget extends WidgetType {
     const dom = document.createElement('div');
     dom.className = 'lmd-table-widget';
     dom.title = this.hint;
-    const cleanup = (this.opts.render ?? renderPlainTable)(this.text, dom);
+    const cleanup = this.opts.render?.(this.text, dom);
     if (cleanup) cleanups.set(dom, cleanup);
     // Клик — курсор в ту же строку исходника: таблица раскрывается в текст с |
     dom.addEventListener('mousedown', (e) => {
-      if ((e.target as HTMLElement).closest('a')) return;
+      if ((e.target as HTMLElement).closest('a,button,input,select,textarea')) return;
       e.preventDefault();
       const rows = [...dom.querySelectorAll('tr')];
       const row = rows.indexOf((e.target as HTMLElement).closest('tr')!);
@@ -656,10 +663,34 @@ function tablesField(opts: TableOptions, hint: string) {
 
 // ------------------------------------------------------------------ картинки: вставка файлов и список адресов
 
-const IMAGE_SRC = /!\[[^\]\n]*\]\(([^)\s]+)/g;
+const normalizeAddress = (url: string) => url.replace(/^<(.*)>$/, '$1').replace(/\\([()\\])/g, '$1');
 
-/** Адреса всех картинок `![…](адрес)` в тексте */
-export const imageSources = (text: string) => [...text.matchAll(IMAGE_SRC)].map((m) => m[1]);
+function linkAddress(state: Source, node: SyntaxNode, definitions: Map<string, string>) {
+  const url = node.getChild('URL');
+  const address = url ? state.sliceDoc(url.from, url.to) : definitions.get(referenceLabel(state, node));
+  return address && normalizeAddress(address);
+}
+
+/** Разбор дерева исключает код и экранированные примеры, учитывает ссылки по метке. */
+export function imageSources(text: string) {
+  if (!text.includes('![')) return [];
+  const tree = liveMarkdownLanguage.parser.parse(text);
+  const state: Source = { sliceDoc: (a, b) => text.slice(a, b) };
+  return collectImages(state, tree);
+}
+
+function collectImages(state: Source, tree: Tree) {
+  const definitions = linkDefinitions(state, tree.topNode);
+  const sources: string[] = [];
+  tree.iterate({
+    enter({ node }) {
+      if (node.name !== 'Image') return;
+      const address = linkAddress(state, node, definitions);
+      if (address) sources.push(address);
+    },
+  });
+  return sources;
+}
 
 function imageExtensions(opts: ImageOptions): Extension[] {
   const accept = opts.accept ?? ((f: File) => f.type.startsWith('image/'));
@@ -684,18 +715,29 @@ function imageExtensions(opts: ImageOptions): Extension[] {
   ];
   if (opts.onChange) {
     const onChange = opts.onChange;
+    const sources = (state: EditorState) =>
+      syntaxTreeAvailable(state) && syntaxTree(state).topNode.name === 'Document'
+        ? collectImages(state, syntaxTree(state))
+        : imageSources(state.doc.toString());
     out.push(
       ViewPlugin.define((view) => {
-        let last = imageSources(view.state.doc.toString());
+        let last = sources(view.state);
+        let active = true;
         // После создания вида — колбэк может менять состояние приложения
-        queueMicrotask(() => onChange(last));
+        queueMicrotask(() => {
+          if (active) onChange(last);
+        });
         return {
           update(u: ViewUpdate) {
             if (!u.docChanged) return;
-            const next = imageSources(u.state.doc.toString());
+            const next = sources(u.state);
             if (next.join('\n') === last.join('\n')) return;
+            active = false;
             last = next;
             onChange(next);
+          },
+          destroy() {
+            active = false;
           },
         };
       }),
@@ -717,12 +759,45 @@ export const liveMarkdownLanguage = new Language(
   'markdown',
 );
 
+// У GFM таблица распознаётся по числу ячеек заголовка. Скрываем внутренние
+// разделители только на входе парсера. Длина, позиции и сам документ не меняются.
+function tokenLanguage(tokens: readonly InlineToken[]) {
+  if (!tokens.length) return liveMarkdownLanguage;
+  const mask = (text: string) => {
+    if (!text.includes('|')) return text;
+    const chars = text.split('');
+    for (const hit of matchTokens(text, tokens))
+      for (let i = hit.from; i < hit.to; i++) if (chars[i] === '|') chars[i] = '¦';
+    return chars.join('');
+  };
+  class TokenParser extends Parser {
+    createParse(input: Input, fragments: readonly TreeFragment[], ranges: readonly { from: number; to: number }[]) {
+      return liveMarkdownLanguage.parser.createParse(
+        {
+          length: input.length,
+          lineChunks: input.lineChunks,
+          chunk: (from) => mask(input.chunk(from)),
+          read: (from, to) => mask(input.read(from, to)),
+        },
+        fragments,
+        ranges,
+      );
+    }
+  }
+  return new Language(markdownLanguage.data, new TokenParser(), [], 'markdown');
+}
+
 /** Живой Markdown для CodeMirror 6 — одно расширение со всеми частями */
 export function liveMarkdown(options: LiveMarkdownOptions = {}): Extension {
   const phrases: Phrases = { ...defaultPhrases, ...options.phrases };
   const tokens = options.tokens ?? [];
   const images = options.images === false ? false : (options.images ?? {});
-  const openLink = options.openLink ?? ((url: string) => window.open(url, '_blank', 'noreferrer'));
+  const openLink =
+    options.openLink ??
+    ((url: string) => {
+      if (!/[\u0000-\u0020]/.test(url) && (/^(https?:|mailto:)/i.test(url) || !/^[^/?#]*:/.test(url)))
+        window.open(url, '_blank', 'noreferrer');
+    });
 
   const preview = ViewPlugin.fromClass(
     class {
@@ -764,15 +839,13 @@ export function liveMarkdown(options: LiveMarkdownOptions = {}): Extension {
             const pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
             if (pos === null) return false;
             for (let n: SyntaxNode | null = syntaxTree(view.state).resolveInner(pos, 1); n; n = n.parent) {
-              let url: SyntaxNode | null;
-              if (isPlainBrackets(view.state, n)) continue;
-              if (n.name === 'Link') url = n.getChild('URL');
-              else if (n.name === 'URL' && !isLinkLike(n.parent)) url = n;
-              else continue;
-              if (url) {
-                const href = view.state.sliceDoc(url.from, url.to);
-                openLink(/^www\./i.test(href) ? `https://${href}` : href);
-              }
+              let href: string | undefined;
+              if (n.name === 'Link')
+                href = linkAddress(view.state, n, linkDefinitions(view.state, syntaxTree(view.state).topNode));
+              else if (n.name === 'URL' && !isLinkLike(n.parent))
+                href = normalizeAddress(view.state.sliceDoc(n.from, n.to));
+              if (!href) continue;
+              openLink(/^www\./i.test(href) ? 'https://' + href : href);
               e.preventDefault();
               return true;
             }
@@ -784,15 +857,18 @@ export function liveMarkdown(options: LiveMarkdownOptions = {}): Extension {
   );
 
   const ext: Extension[] = [];
-  if (options.language !== false) ext.push(liveMarkdownLanguage);
+  if (options.language !== false) ext.push(tokenLanguage(tokens));
   if (options.keymap !== false)
     // Свои команды раньше стандартных: Tab/Shift+Tab — вложенность списков и ячейки таблиц, Backspace за маркером,
     // Ctrl+B/I/E/K, Ctrl+Enter — чекбокс; затем Enter продолжает список
-    ext.push(Prec.high(keymap.of(liveMarkdownKeymap)), Prec.high(keymap.of(markdownKeymap)));
+    ext.push(Prec.high(keymap.of(markdownKeys(tokens))), Prec.high(keymap.of(markdownKeymap)));
   ext.push(preview);
   if (options.tables !== false) {
     ext.push(
-      tablesField(options.tables ?? {}, phrases.tableHint),
+      tablesField(
+        options.tables?.render ? options.tables : { render: (src, dom) => renderPlainTable(src, dom, tokens) },
+        phrases.tableHint,
+      ),
       EditorView.focusChangeEffect.of((_, focusing) => setFocus.of(focusing)),
     );
   }

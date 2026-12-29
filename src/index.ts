@@ -22,3 +22,5 @@ export {
 } from './commands.ts';
 export { letterLists } from './letters.ts';
 export { liveMarkdownTheme } from './theme.ts';
+export { toggleTaskLine, type ImageSettings } from './shared.ts';
+export type { TokenPattern } from './inline.ts';

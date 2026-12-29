@@ -1,3 +1,5 @@
+import { cellSeparators, type TokenPattern } from './inline.ts';
+import { TASK } from './shared.ts';
 import { indentLess, indentMore } from '@codemirror/commands';
 import { EditorSelection, type ChangeSpec, type EditorState, type StateCommand } from '@codemirror/state';
 import { syntaxTree } from '@codemirror/language';
@@ -243,8 +245,6 @@ export const insertLink: StateCommand = ({ state, dispatch }) => {
   return true;
 };
 
-const TASK = /^(\s*(?:[-*+]|\d+[.)]|[a-zа-яё]\))\s+)\[([ xX])\]/i;
-
 /** Ctrl+Enter: переключить чекбокс; пункт без чекбокса или обычная строка — сделать чекбоксом */
 export const toggleTask: StateCommand = ({ state, dispatch }) => {
   const lines = new Set<number>();
@@ -273,15 +273,16 @@ export const toggleTask: StateCommand = ({ state, dispatch }) => {
 // ------------------------------------------------------------------ таблицы: Tab / Shift+Tab — к соседней ячейке
 
 /** Tab / Shift+Tab в строке таблицы: к соседней ячейке */
-export function tableCell(dir: 1 | -1): StateCommand {
+export function tableCell(dir: 1 | -1, tokens: readonly TokenPattern[] = []): StateCommand {
   return ({ state, dispatch }) => {
     const head = state.selection.main.head;
     const line = state.doc.lineAt(head);
     if (!line.text.trimStart().startsWith('|')) return false;
     // Начала ячеек: позиции сразу после каждого «|», кроме последнего
-    const starts: number[] = [];
-    for (let i = 0; i < line.text.length; i++)
-      if (line.text[i] === '|' && i < line.text.trimEnd().length - 1) starts.push(i + 1);
+    const end = line.text.trimEnd().length - 1;
+    const starts = cellSeparators(line.text, tokens)
+      .filter((i) => i < end)
+      .map((i) => i + 1);
     const col = head - line.from;
     let target: number | undefined;
     if (dir === 1) target = starts.find((p) => p > col);
@@ -367,15 +368,18 @@ export const continueLetterList: StateCommand = ({ state, dispatch }) => {
 };
 
 /** Сочетания живого Markdown. Ставить с Prec.high — раньше стандартных Tab и Backspace */
-export const liveMarkdownKeymap: readonly KeyBinding[] = [
-  { key: 'Backspace', run: deleteListMarker },
-  { key: 'Tab', run: tableCell(1), shift: tableCell(-1) },
-  { key: 'Tab', run: shiftLists(1), shift: shiftLists(-1) },
-  { key: 'Mod-b', run: wrap('**') },
-  { key: 'Mod-i', run: wrap('*') },
-  { key: 'Mod-e', run: wrap('`') },
-  { key: 'Mod-Shift-x', run: wrap('~~') },
-  { key: 'Mod-k', run: insertLink },
-  { key: 'Mod-Enter', run: toggleTask },
-  { key: 'Enter', run: continueLetterList },
-];
+export function markdownKeys(tokens: readonly TokenPattern[]): readonly KeyBinding[] {
+  return [
+    { key: 'Backspace', run: deleteListMarker },
+    { key: 'Tab', run: tableCell(1, tokens), shift: tableCell(-1, tokens) },
+    { key: 'Tab', run: shiftLists(1), shift: shiftLists(-1) },
+    { key: 'Mod-b', run: wrap('**') },
+    { key: 'Mod-i', run: wrap('*') },
+    { key: 'Mod-e', run: wrap('`') },
+    { key: 'Mod-Shift-x', run: wrap('~~') },
+    { key: 'Mod-k', run: insertLink },
+    { key: 'Mod-Enter', run: toggleTask },
+    { key: 'Enter', run: continueLetterList },
+  ];
+}
+export const liveMarkdownKeymap = markdownKeys([]);
